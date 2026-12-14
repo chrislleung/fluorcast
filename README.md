@@ -461,6 +461,410 @@ sbatch slurm/run_full_paired_molecule.sbatch
 sbatch slurm/run_full_paired_scaffold.sbatch
 ```
 
+## What the Models Are Doing
+
+### Tree and Fingerprint Models
+
+RF, ExtraTrees, HistGB, GBDT, and MLP models use fixed molecular features:
+
+```text
+chromophore SMILES → Morgan fingerprint + molecular descriptors
+solvent SMILES/name → solvent descriptor vector
+combined vector → prediction
+```
+
+These models are strong baselines. RF is currently the best global emission model.
+
+### Graph Neural Networks
+
+Graph models use the molecule as a graph:
+
+```text
+atoms = nodes
+bonds = edges
+atom/bond features = graph features
+```
+
+Workflow:
+
+```text
+SMILES → RDKit molecule → molecular graph → GCN/GIN/MPNN → learned molecular embedding
+learned molecular embedding + solvent descriptors → emission/QY prediction
+```
+
+Current graph results:
+
+```text
+graph_gin = best stable graph emission model
+graph_gcn = can perform well but is seed-sensitive
+graph_mpnn = weak in current implementation
+```
+
+### Applicability Domain
+
+The predictor reports nearest training-set similarity using Morgan fingerprint Tanimoto similarity.
+
+Important columns:
+
+```text
+nearest_training_similarity
+nearest_training_smiles
+confidence_label
+outside_applicability_domain
+```
+
+Low-similarity predictions should be treated as rough estimates, not confirmed experimental values.
+
+### Model Disagreement
+
+The all-model predictor compares outputs from tree, MLP, and graph models.
+
+High disagreement means:
+
+```text
+prediction uncertainty is high
+```
+
+This is especially important for outside-domain molecules.
+
+---
+
+ 
+## ConforFormer: 3D Molecular Representations
+
+FluorCast integrates **ConforFormer**, a pretrained molecular representation model that uses 3D molecular conformations to generate learned molecular embeddings.
+
+Unlike conventional Morgan fingerprints, which encode local molecular connectivity, ConforFormer incorporates conformer-dependent geometric information into its learned representations.
+
+The ConforFormer workflow supports prediction of:
+
+- Absorption wavelength (`absorption_nm`)
+- Emission wavelength (`emission_nm`)
+- Quantum yield (`quantum_yield`)
+- Stokes shift (`stokes_shift_nm`)
+
+### Original Implementation and Attribution
+
+The ConforFormer molecular encoder was originally developed by the authors of the [ConforFormer project](https://github.com/EPiCs-group/ConforFormer).
+
+FluorCast builds upon the pretrained ConforFormer architecture by integrating its 3D molecular embeddings into a solvent-aware machine learning pipeline for predicting absorption wavelengths, emission wavelengths, quantum yields, and Stokes shifts.
+
+The original ConforFormer implementation is included as a Git submodule under `third_party/ConforFormer`. Pretrained model weights are available through the [official Hugging Face repository](https://huggingface.co/ConforFormer/ConforFormer).
+
+FluorCast's downstream training, molecular feature fusion, and fluorescence prediction workflows are implemented separately from the original ConforFormer project.
+
+### 1. Model Architecture
+
+The ConforFormer pipeline follows these steps:
+
+```text
+Chromophore SMILES
+    |
+    v
+RDKit canonicalization
+    |
+    v
+3D conformer generation
+    |
+    v
+Pretrained ConforFormer encoder
+    |
+    v
+512-dimensional conformer embeddings
+    |
+    v
+Conformer pooling
+    |
+    +---- Mean pooling
+    +---- Lowest-energy pooling
+    +---- Boltzmann-weighted pooling (298 K)
+    |
+    v
+Molecular embedding + solvent descriptors
+    |
+    v
+Downstream supervised regression
+    |
+    v
+Absorption / Emission / Quantum Yield / Stokes Shift
+```
+
+Three molecular feature configurations are supported:
+
+| Feature set | Description |
+|---|---|
+| `conforformer_solvent` | ConforFormer embedding + solvent descriptors |
+| `morgan_solvent` | Morgan fingerprint + solvent descriptors |
+| `conforformer_morgan_solvent` | ConforFormer embedding + Morgan fingerprint + solvent descriptors |
+
+The Morgan-only configuration provides a baseline for evaluating the contribution of 3D molecular representations.
+
+### 2. Environment Setup
+
+The ConforFormer encoder requires a separate compatible Python environment with PyTorch, RDKit, and the upstream Uni-Core/Uni-Mol dependencies.
+
+The Nibi workflow uses the following environment path:
+
+```bash
+cd ~/scratch/FluorCast
+
+module purge
+module load python/3.11
+module load gcc
+module load rdkit
+
+export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
+```
+
+The environment must be provisioned with compatible encoder dependencies before running the pipeline. Installing the standard FluorCast requirements alone is not sufficient.
+
+Initialize the upstream ConforFormer submodule:
+
+```bash
+git submodule update --init --recursive
+```
+
+Verify the environment:
+
+```bash
+"$FLUORCAST_PYTHON" -c "import torch, rdkit; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
+
+"$FLUORCAST_PYTHON" scripts/smoke_conforformer_encoder.py --env-report
+```
+
+Detailed dependency setup and compatibility instructions are available in:
+
+- `docs/conforformer/WSL2_ENCODER_SETUP.md`
+- `docs/conforformer/LOCAL_ENCODER_COMPATIBILITY.md`
+- `docs/conforformer/CHECKPOINT_ASSET_MAP.md`
+
+### 3. Required Model Assets
+
+The pretrained ConforFormer checkpoint must be available locally:
+
+```text
+models/conforformer/ConforFormer.pt
+```
+
+The repository includes the dictionary configuration:
+
+```text
+configs/conforformer/OMOL_full_dict.txt
+```
+
+**Note:** Pretrained checkpoint weights and trained downstream model artifacts are not tracked in Git. Download or transfer the checkpoint separately and verify its compatibility with the dictionary and encoder.
+
+The upstream checkpoint is available from:
+
+https://huggingface.co/ConforFormer/ConforFormer
+
+### 4. Training ConforFormer Models
+
+The full training workflow uses the standardized FluorCast dataset:
+
+```text
+data/processed/fluodb_lite/combined_deduplicated.csv
+```
+
+The training process consists of four main stages:
+
+1. Generate an inventory of unique chromophores.
+2. Generate and cache 3D molecular conformers.
+3. Extract ConforFormer embeddings using GPU inference.
+4. Train solvent-aware downstream regression models.
+
+The included Slurm scripts automate the full workflow.
+
+#### Run a Small Validation Experiment
+
+Before submitting the full dataset, run a small canary experiment:
+
+```bash
+cd ~/scratch/FluorCast
+
+export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
+
+export FLUORCAST_DATASET="data/processed/fluodb_lite/combined_deduplicated.csv"
+
+export FLUORCAST_CHECKPOINT="models/conforformer/ConforFormer.pt"
+
+export FLUORCAST_DICTIONARY="configs/conforformer/OMOL_full_dict.txt"
+
+export FLUORCAST_MAX_MOLECULES=256
+export FLUORCAST_SHARD_SIZE=128
+
+export FLUORCAST_RUN_ID="canary_$(date -u +%Y%m%dT%H%M%SZ)"
+
+mkdir -p outputs/slurm
+
+bash slurm/conforformer/submit_full_pipeline.sh
+```
+
+#### Train on the Full Dataset
+
+Once the validation run is successful:
+
+```bash
+cd ~/scratch/FluorCast
+
+export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
+
+export FLUORCAST_DATASET="data/processed/fluodb_lite/combined_deduplicated.csv"
+
+export FLUORCAST_CHECKPOINT="models/conforformer/ConforFormer.pt"
+
+export FLUORCAST_DICTIONARY="configs/conforformer/OMOL_full_dict.txt"
+
+unset FLUORCAST_MAX_MOLECULES
+
+export FLUORCAST_SHARD_SIZE=128
+
+export FLUORCAST_RUN_ID="full_$(date -u +%Y%m%dT%H%M%SZ)"
+
+mkdir -p outputs/slurm
+
+bash slurm/conforformer/submit_full_pipeline.sh
+```
+
+The submission script automatically schedules CPU conformer generation, GPU embedding extraction, embedding finalization, and downstream model training using Slurm dependencies.
+
+Monitor jobs:
+
+```bash
+squeue -u "$USER"
+```
+
+Inspect logs:
+
+```bash
+ls -lh outputs/slurm/
+```
+
+#### Downstream Training Configuration
+
+The default downstream workflow uses a molecule-grouped split to reduce leakage between training and evaluation.
+
+The training, validation, and test proportions are:
+
+```text
+Training:   60%
+Validation: 20%
+Test:       20%
+```
+
+A scaffold-grouped split is also supported.
+
+The downstream trainer evaluates ConforFormer representations, Morgan fingerprints, and feature fusion, using available target labels and fixed split assignments.
+
+It supports three ConforFormer pooling methods:
+
+- `mean`
+- `lowest_energy`
+- `boltzmann_298k`
+
+To train downstream models manually using existing embeddings:
+
+```bash
+"$FLUORCAST_PYTHON" scripts/train_conforformer_downstream.py \
+  --dataset data/processed/fluodb_lite/combined_deduplicated.csv \
+  --embedding-run-root outputs/conforformer/full_dataset/YOUR_RUN_ID \
+  --solvent-descriptors data/solvent_descriptors_expanded_deep4chem.csv \
+  --out-dir outputs/conforformer/downstream/YOUR_RUN_ID \
+  --model-out-dir models/conforformer_downstream/YOUR_RUN_ID \
+  --split-type molecule \
+  --seed 0 \
+  --n-jobs 16
+```
+
+Replace `YOUR_RUN_ID` with the actual training run identifier.
+
+### 5. Training Outputs
+
+The embedding pipeline writes its results under:
+
+```text
+outputs/conforformer/full_dataset/<run_id>/
+```
+
+This directory contains:
+
+```text
+inventory/
+conformer_status/
+embeddings/
+embedding_index.csv
+embedding_manifest.json
+embedding_summary.json
+failed_molecules.csv
+```
+
+Downstream training results are written to:
+
+```text
+outputs/conforformer/downstream/<run_id>/
+```
+
+Important files include:
+
+```text
+metrics.csv
+metrics.json
+selection_results.csv
+split_assignments.csv
+leakage_check.json
+training_manifest.json
+predictions/
+reports/
+```
+
+Trained model artifacts are stored under:
+
+```text
+models/conforformer_downstream/<run_id>/<split_type>/<pooling>/<feature_set>/<target>/
+```
+
+Each trained target directory contains a saved estimator (`model.joblib`) and its feature metadata (`feature_metadata.json`).
+
+### 6. Predicting New Molecules
+
+For single-molecule and batch inference, see the consolidated
+[Predicting New Molecules](#predicting-new-molecules) section below. It includes
+the GPU submission, explicit model-root selection, feature configurations,
+environment/module checks and output interpretation.
+
+### 7. Model Validation
+
+Run the ConforFormer tests:
+
+```bash
+python -m pytest \
+  tests/test_conforformer_adapter.py \
+  tests/test_conforformer_cache.py \
+  tests/test_conforformer_config.py \
+  tests/test_conforformer_dictionary.py \
+  tests/test_conformer_generation.py \
+  tests/test_conforformer_preprocess.py \
+  tests/test_conforformer_full_pipeline.py \
+  tests/test_predict_conforformer_case.py
+```
+
+The full dataset workflow validates embedding integrity, checks molecule-level leakage, and records reproducibility metadata.
+
+Model comparisons should use the same target, data split, and comparison cohort. Metrics from different cohorts or training protocols should not be treated as directly equivalent.
+
+### 8. Additional Documentation
+
+Detailed implementation and experiment documentation:
+
+- [Full Dataset Workflow](docs/conforformer/FULL_DATASET_WORKFLOW.md)
+- [Implementation Plan](docs/conforformer/IMPLEMENTATION_PLAN.md)
+- [Checkpoint Asset Map](docs/conforformer/CHECKPOINT_ASSET_MAP.md)
+- [Local Encoder Compatibility](docs/conforformer/LOCAL_ENCODER_COMPATIBILITY.md)
+- [Upstream Audit](docs/conforformer/UPSTREAM_AUDIT.md)
+
+**Note:** ConforFormer model checkpoints, intermediate embedding caches, trained downstream estimators, and generated predictions should remain outside Git version control. The repository tracks the implementation, configurations, scripts, and documentation needed to reproduce experiments.
+
+
 ## Predicting New Molecules
 
 ### Run all model families on Nibi (recommended)
@@ -845,410 +1249,6 @@ cat outputs/slurm/<LOG_FILE>.err
 ```
 
 ---
-
-## What the Models Are Doing
-
-### Tree and Fingerprint Models
-
-RF, ExtraTrees, HistGB, GBDT, and MLP models use fixed molecular features:
-
-```text
-chromophore SMILES → Morgan fingerprint + molecular descriptors
-solvent SMILES/name → solvent descriptor vector
-combined vector → prediction
-```
-
-These models are strong baselines. RF is currently the best global emission model.
-
-### Graph Neural Networks
-
-Graph models use the molecule as a graph:
-
-```text
-atoms = nodes
-bonds = edges
-atom/bond features = graph features
-```
-
-Workflow:
-
-```text
-SMILES → RDKit molecule → molecular graph → GCN/GIN/MPNN → learned molecular embedding
-learned molecular embedding + solvent descriptors → emission/QY prediction
-```
-
-Current graph results:
-
-```text
-graph_gin = best stable graph emission model
-graph_gcn = can perform well but is seed-sensitive
-graph_mpnn = weak in current implementation
-```
-
-### Applicability Domain
-
-The predictor reports nearest training-set similarity using Morgan fingerprint Tanimoto similarity.
-
-Important columns:
-
-```text
-nearest_training_similarity
-nearest_training_smiles
-confidence_label
-outside_applicability_domain
-```
-
-Low-similarity predictions should be treated as rough estimates, not confirmed experimental values.
-
-### Model Disagreement
-
-The all-model predictor compares outputs from tree, MLP, and graph models.
-
-High disagreement means:
-
-```text
-prediction uncertainty is high
-```
-
-This is especially important for outside-domain molecules.
-
----
-
- 
-## ConforFormer: 3D Molecular Representations
-
-FluorCast integrates **ConforFormer**, a pretrained molecular representation model that uses 3D molecular conformations to generate learned molecular embeddings.
-
-Unlike conventional Morgan fingerprints, which encode local molecular connectivity, ConforFormer incorporates conformer-dependent geometric information into its learned representations.
-
-The ConforFormer workflow supports prediction of:
-
-- Absorption wavelength (`absorption_nm`)
-- Emission wavelength (`emission_nm`)
-- Quantum yield (`quantum_yield`)
-- Stokes shift (`stokes_shift_nm`)
-
-### Original Implementation and Attribution
-
-The ConforFormer molecular encoder was originally developed by the authors of the [ConforFormer project](https://github.com/EPiCs-group/ConforFormer).
-
-FluorCast builds upon the pretrained ConforFormer architecture by integrating its 3D molecular embeddings into a solvent-aware machine learning pipeline for predicting absorption wavelengths, emission wavelengths, quantum yields, and Stokes shifts.
-
-The original ConforFormer implementation is included as a Git submodule under `third_party/ConforFormer`. Pretrained model weights are available through the [official Hugging Face repository](https://huggingface.co/ConforFormer/ConforFormer).
-
-FluorCast's downstream training, molecular feature fusion, and fluorescence prediction workflows are implemented separately from the original ConforFormer project.
-
-### 1. Model Architecture
-
-The ConforFormer pipeline follows these steps:
-
-```text
-Chromophore SMILES
-    |
-    v
-RDKit canonicalization
-    |
-    v
-3D conformer generation
-    |
-    v
-Pretrained ConforFormer encoder
-    |
-    v
-512-dimensional conformer embeddings
-    |
-    v
-Conformer pooling
-    |
-    +---- Mean pooling
-    +---- Lowest-energy pooling
-    +---- Boltzmann-weighted pooling (298 K)
-    |
-    v
-Molecular embedding + solvent descriptors
-    |
-    v
-Downstream supervised regression
-    |
-    v
-Absorption / Emission / Quantum Yield / Stokes Shift
-```
-
-Three molecular feature configurations are supported:
-
-| Feature set | Description |
-|---|---|
-| `conforformer_solvent` | ConforFormer embedding + solvent descriptors |
-| `morgan_solvent` | Morgan fingerprint + solvent descriptors |
-| `conforformer_morgan_solvent` | ConforFormer embedding + Morgan fingerprint + solvent descriptors |
-
-The Morgan-only configuration provides a baseline for evaluating the contribution of 3D molecular representations.
-
-### 2. Environment Setup
-
-The ConforFormer encoder requires a separate compatible Python environment with PyTorch, RDKit, and the upstream Uni-Core/Uni-Mol dependencies.
-
-The Nibi workflow uses the following environment path:
-
-```bash
-cd ~/scratch/FluorCast
-
-module purge
-module load python/3.11
-module load gcc
-module load rdkit
-
-export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
-```
-
-The environment must be provisioned with compatible encoder dependencies before running the pipeline. Installing the standard FluorCast requirements alone is not sufficient.
-
-Initialize the upstream ConforFormer submodule:
-
-```bash
-git submodule update --init --recursive
-```
-
-Verify the environment:
-
-```bash
-"$FLUORCAST_PYTHON" -c "import torch, rdkit; print('PyTorch:', torch.__version__); print('CUDA:', torch.cuda.is_available())"
-
-"$FLUORCAST_PYTHON" scripts/smoke_conforformer_encoder.py --env-report
-```
-
-Detailed dependency setup and compatibility instructions are available in:
-
-- `docs/conforformer/WSL2_ENCODER_SETUP.md`
-- `docs/conforformer/LOCAL_ENCODER_COMPATIBILITY.md`
-- `docs/conforformer/CHECKPOINT_ASSET_MAP.md`
-
-### 3. Required Model Assets
-
-The pretrained ConforFormer checkpoint must be available locally:
-
-```text
-models/conforformer/ConforFormer.pt
-```
-
-The repository includes the dictionary configuration:
-
-```text
-configs/conforformer/OMOL_full_dict.txt
-```
-
-**Note:** Pretrained checkpoint weights and trained downstream model artifacts are not tracked in Git. Download or transfer the checkpoint separately and verify its compatibility with the dictionary and encoder.
-
-The upstream checkpoint is available from:
-
-https://huggingface.co/ConforFormer/ConforFormer
-
-### 4. Training ConforFormer Models
-
-The full training workflow uses the standardized FluorCast dataset:
-
-```text
-data/processed/fluodb_lite/combined_deduplicated.csv
-```
-
-The training process consists of four main stages:
-
-1. Generate an inventory of unique chromophores.
-2. Generate and cache 3D molecular conformers.
-3. Extract ConforFormer embeddings using GPU inference.
-4. Train solvent-aware downstream regression models.
-
-The included Slurm scripts automate the full workflow.
-
-#### Run a Small Validation Experiment
-
-Before submitting the full dataset, run a small canary experiment:
-
-```bash
-cd ~/scratch/FluorCast
-
-export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
-
-export FLUORCAST_DATASET="data/processed/fluodb_lite/combined_deduplicated.csv"
-
-export FLUORCAST_CHECKPOINT="models/conforformer/ConforFormer.pt"
-
-export FLUORCAST_DICTIONARY="configs/conforformer/OMOL_full_dict.txt"
-
-export FLUORCAST_MAX_MOLECULES=256
-export FLUORCAST_SHARD_SIZE=128
-
-export FLUORCAST_RUN_ID="canary_$(date -u +%Y%m%dT%H%M%SZ)"
-
-mkdir -p outputs/slurm
-
-bash slurm/conforformer/submit_full_pipeline.sh
-```
-
-#### Train on the Full Dataset
-
-Once the validation run is successful:
-
-```bash
-cd ~/scratch/FluorCast
-
-export FLUORCAST_PYTHON="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
-
-export FLUORCAST_DATASET="data/processed/fluodb_lite/combined_deduplicated.csv"
-
-export FLUORCAST_CHECKPOINT="models/conforformer/ConforFormer.pt"
-
-export FLUORCAST_DICTIONARY="configs/conforformer/OMOL_full_dict.txt"
-
-unset FLUORCAST_MAX_MOLECULES
-
-export FLUORCAST_SHARD_SIZE=128
-
-export FLUORCAST_RUN_ID="full_$(date -u +%Y%m%dT%H%M%SZ)"
-
-mkdir -p outputs/slurm
-
-bash slurm/conforformer/submit_full_pipeline.sh
-```
-
-The submission script automatically schedules CPU conformer generation, GPU embedding extraction, embedding finalization, and downstream model training using Slurm dependencies.
-
-Monitor jobs:
-
-```bash
-squeue -u "$USER"
-```
-
-Inspect logs:
-
-```bash
-ls -lh outputs/slurm/
-```
-
-#### Downstream Training Configuration
-
-The default downstream workflow uses a molecule-grouped split to reduce leakage between training and evaluation.
-
-The training, validation, and test proportions are:
-
-```text
-Training:   60%
-Validation: 20%
-Test:       20%
-```
-
-A scaffold-grouped split is also supported.
-
-The downstream trainer evaluates ConforFormer representations, Morgan fingerprints, and feature fusion, using available target labels and fixed split assignments.
-
-It supports three ConforFormer pooling methods:
-
-- `mean`
-- `lowest_energy`
-- `boltzmann_298k`
-
-To train downstream models manually using existing embeddings:
-
-```bash
-"$FLUORCAST_PYTHON" scripts/train_conforformer_downstream.py \
-  --dataset data/processed/fluodb_lite/combined_deduplicated.csv \
-  --embedding-run-root outputs/conforformer/full_dataset/YOUR_RUN_ID \
-  --solvent-descriptors data/solvent_descriptors_expanded_deep4chem.csv \
-  --out-dir outputs/conforformer/downstream/YOUR_RUN_ID \
-  --model-out-dir models/conforformer_downstream/YOUR_RUN_ID \
-  --split-type molecule \
-  --seed 0 \
-  --n-jobs 16
-```
-
-Replace `YOUR_RUN_ID` with the actual training run identifier.
-
-### 5. Training Outputs
-
-The embedding pipeline writes its results under:
-
-```text
-outputs/conforformer/full_dataset/<run_id>/
-```
-
-This directory contains:
-
-```text
-inventory/
-conformer_status/
-embeddings/
-embedding_index.csv
-embedding_manifest.json
-embedding_summary.json
-failed_molecules.csv
-```
-
-Downstream training results are written to:
-
-```text
-outputs/conforformer/downstream/<run_id>/
-```
-
-Important files include:
-
-```text
-metrics.csv
-metrics.json
-selection_results.csv
-split_assignments.csv
-leakage_check.json
-training_manifest.json
-predictions/
-reports/
-```
-
-Trained model artifacts are stored under:
-
-```text
-models/conforformer_downstream/<run_id>/<split_type>/<pooling>/<feature_set>/<target>/
-```
-
-Each trained target directory contains a saved estimator (`model.joblib`) and its feature metadata (`feature_metadata.json`).
-
-### 6. Predicting New Molecules
-
-For single-molecule and batch inference, see the consolidated
-[Predicting New Molecules](#predicting-new-molecules) section above. It includes
-the GPU submission, explicit model-root selection, feature configurations,
-environment/module checks and output interpretation.
-
-### 7. Model Validation
-
-Run the ConforFormer tests:
-
-```bash
-python -m pytest \
-  tests/test_conforformer_adapter.py \
-  tests/test_conforformer_cache.py \
-  tests/test_conforformer_config.py \
-  tests/test_conforformer_dictionary.py \
-  tests/test_conformer_generation.py \
-  tests/test_conforformer_preprocess.py \
-  tests/test_conforformer_full_pipeline.py \
-  tests/test_predict_conforformer_case.py
-```
-
-The full dataset workflow validates embedding integrity, checks molecule-level leakage, and records reproducibility metadata.
-
-Model comparisons should use the same target, data split, and comparison cohort. Metrics from different cohorts or training protocols should not be treated as directly equivalent.
-
-### 8. Additional Documentation
-
-Detailed implementation and experiment documentation:
-
-- [Full Dataset Workflow](docs/conforformer/FULL_DATASET_WORKFLOW.md)
-- [Implementation Plan](docs/conforformer/IMPLEMENTATION_PLAN.md)
-- [Checkpoint Asset Map](docs/conforformer/CHECKPOINT_ASSET_MAP.md)
-- [Local Encoder Compatibility](docs/conforformer/LOCAL_ENCODER_COMPATIBILITY.md)
-- [Upstream Audit](docs/conforformer/UPSTREAM_AUDIT.md)
-
-**Note:** ConforFormer model checkpoints, intermediate embedding caches, trained downstream estimators, and generated predictions should remain outside Git version control. The repository tracks the implementation, configurations, scripts, and documentation needed to reproduce experiments.
-
 
 ## Git Notes
 
