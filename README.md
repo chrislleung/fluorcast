@@ -1,4 +1,4 @@
-﻿# FluorCast
+# FluorCast
 
 FluorCast is a solvent-aware machine learning workflow for predicting fluorescent molecule properties from:
 
@@ -193,12 +193,11 @@ git pull origin main
 
 ## Slurm Script Organization
 
-Most prediction users should run the full hybrid prediction workflow:
-
-```bash
-mkdir -p outputs/slurm
-sbatch slurm/run_predict_full_fluorcast.sbatch
-```
+For custom predictions, use [Predicting New Molecules](#predicting-new-molecules),
+which submits the base/hybrid and ConforFormer jobs with the required SMILES,
+trained model paths and environment setup. The hybrid-only wrapper
+`slurm/run_predict_full_fluorcast.sbatch` requires explicit SMILES and output
+environment variables; do not submit it without those inputs.
 
 Most experiment users should use the hybrid and paired spectral workflows under
 `slurm/`.
@@ -464,173 +463,306 @@ sbatch slurm/run_full_paired_scaffold.sbatch
 
 ## Predicting New Molecules
 
-### Predicting custom molecules with ConforFormer
+### Run all model families on Nibi (recommended)
 
-Use this path when you want the trained ConforFormer downstream models rather
-than the hybrid production workflow. It generates a fresh ConforFormer embedding
-for a new chromophore SMILES, combines it with the same Morgan fingerprint and
-solvent descriptor representation used in downstream training, validates the
-saved feature schema, and loads saved models only.
+After installation and training, use the following single copy-and-paste block
+from a Nibi login shell. It submits two independent Slurm jobs for the same
+chromophore and solvent: a CPU job for the tree, MLP, graph and production
+hybrid models, and an H100 GPU job for ConforFormer + Morgan + solvent
+descriptors. Neither job retrains models. Edit the input SMILES and paths at
+the top; do not use the example SMILES as a fluorescence benchmark.
 
-Single case:
+**Prerequisites:** trained base and hybrid artifacts (see the experiment
+sections above), the standard FluorCast environment, and the separate
+ConforFormer environment, checkpoint, dictionary and trained downstream
+estimators. The examples assume the base checkout is at
+`~/scratch/FluorCast` and the ConforFormer checkout is at
+`~/scratch/FluorCast-conforformer`. If all assets are in one checkout, point
+both paths at that checkout. Ensure both checkouts contain their respective
+prediction scripts; update an existing checkout with `git pull --ff-only`
+from its intended branch if necessary.
+
+The downstream model root below is an example of the nested layout used on
+Nibi. Replace it with your actual trained run root. It must contain
+`molecule/mean/conforformer_morgan_solvent/<target>/model.joblib` and
+`feature_metadata.json` for absorption, emission and quantum yield. Do not
+point at the parent containing multiple runs or assume the newest run is the
+correct one. To locate candidates:
 
 ```bash
-cd ~/scratch/FluorCast-conforformer
-PY="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
+find ~/scratch/FluorCast-conforformer/models/conforformer_downstream \
+  -type f -name model.joblib \
+  -path '*/molecule/mean/conforformer_morgan_solvent/absorption_nm/model.joblib'
+```
 
-"$PY" scripts/predict_conforformer_case.py \
-  --smiles "YOUR_CHROMOPHORE_SMILES" \
-  --solvent-smiles "O" \
-  --model-root "models/conforformer_downstream/<run_id>" \
+**Submit both jobs:**
+
+```bash
+(
+set -euo pipefail
+
+# Edit these inputs for each prediction.
+export FLUORCAST_SMILES="c1ccccc1"
+export FLUORCAST_SOLVENT_SMILES="CCO"
+export BASE_REPO="$HOME/scratch/FluorCast"
+export CF_REPO="$HOME/scratch/FluorCast-conforformer"
+export BASE_PY="$HOME/scratch/chemfluor_env/bin/python"
+export CF_PY="$HOME/scratch/venvs/fluorcast-conforformer/bin/python"
+export CF_MODEL_ROOT="$CF_REPO/models/conforformer_downstream/full_20260806T004836Z/molecule_seed0_hybrid_mean"
+
+# Override these only if your trained artifacts are elsewhere.
+export TREE_DIR="$BASE_REPO/models/experiments_fluodb"
+export NEURAL_DIR="$BASE_REPO/models/neural_experiments_fluodb"
+export ABS_HYBRID_DIR="$BASE_REPO/models/production_hybrid/absorption_nm"
+export EM_HYBRID_DIR="$BASE_REPO/models/production_hybrid/emission_nm"
+export QY_HYBRID_DIR="$BASE_REPO/models/production_hybrid/quantum_yield"
+export SKIP_HYBRID=0  # Set to 1 for a base-model-only summary.
+
+test -f "$BASE_REPO/scripts/predict_full_fluorcast.py"
+test -f "$CF_REPO/scripts/predict_conforformer_case.py"
+test -x "$BASE_PY"
+test -x "$CF_PY"
+
+# Allocate a unique, shared output directory before submitting either job.
+mkdir -p "$BASE_REPO/outputs/predictions"
+export RESULT_DIR="$(mktemp -d "$BASE_REPO/outputs/predictions/prediction_$(date -u +%Y%m%dT%H%M%SZ)_XXXXXX")"
+
+cd "$BASE_REPO"
+BASE_JOB=$(sbatch --parsable --export=ALL \
+  --job-name=fluorcast_base --time=01:00:00 --mem=16G --cpus-per-task=4 \
+  --output="$RESULT_DIR/base-%j.out" --error="$RESULT_DIR/base-%j.err" <<'SBATCH'
+#!/bin/bash
+set -euo pipefail
+cd "$BASE_REPO"
+
+# A virtual environment alone does not restore module-provided RDKit.
+module purge || true
+module load python/3.11
+module load gcc
+module load rdkit
+"$BASE_PY" -c 'import rdkit, pandas, sklearn, torch; print("Base imports OK")'
+
+args=(
+  --smiles "$FLUORCAST_SMILES"
+  --solvent-smiles "$FLUORCAST_SOLVENT_SMILES"
+  --tree-model-dir "$TREE_DIR"
+  --neural-model-dir "$NEURAL_DIR"
+  --graph-model-dirs
+    models/graph_gin_emission_3seeds_gpu/seed_0/graph_gin
+    models/graph_gin_emission_3seeds_gpu/seed_1/graph_gin
+    models/graph_gin_emission_3seeds_gpu/seed_2/graph_gin
+    models/graph_gcn_emission_3seeds_gpu/seed_0/graph_gcn
+    models/graph_gcn_emission_3seeds_gpu/seed_1/graph_gcn
+    models/graph_gcn_emission_3seeds_gpu/seed_2/graph_gcn
+    models/graph_gin_qy_gpu/graph_gin
+    models/graph_gcn_qy_gpu/graph_gcn
+)
+
+# Preserve the per-model CSV even if a later hybrid report fails.
+status=0
+if [[ "$SKIP_HYBRID" == 1 ]]; then
+  hybrid_args=(--skip-hybrid)
+else
+  hybrid_args=()
+fi
+
+"$BASE_PY" -u scripts/predict_full_fluorcast.py "${args[@]}" \
+  --out-dir "$RESULT_DIR" \
+  --absorption-hybrid-model-dir "$ABS_HYBRID_DIR" \
+  --emission-hybrid-model-dir "$EM_HYBRID_DIR" \
+  --quantum-yield-hybrid-model-dir "$QY_HYBRID_DIR" \
+  "${hybrid_args[@]}" || status=$?
+
+if [[ -s "$RESULT_DIR/base_predictions.csv" ]]; then
+  cp "$RESULT_DIR/base_predictions.csv" "$RESULT_DIR/all_models.csv"
+fi
+exit "$status"
+SBATCH
+)
+
+cd "$CF_REPO"
+CF_JOB=$(sbatch --parsable --export=ALL \
+  --job-name=fluorcast_cf --time=00:30:00 --mem=16G --cpus-per-task=4 \
+  --gpus-per-node=h100:1 \
+  --output="$RESULT_DIR/conforformer-%j.out" --error="$RESULT_DIR/conforformer-%j.err" <<'SBATCH'
+#!/bin/bash
+set -euo pipefail
+cd "$CF_REPO"
+
+module purge || true
+module load python/3.11
+module load gcc
+module load rdkit
+"$CF_PY" -c 'import rdkit, torch; assert torch.cuda.is_available(), "CUDA unavailable"; print("RDKit OK; GPU:", torch.cuda.get_device_name(0))'
+
+test -f models/conforformer/ConforFormer.pt
+test -f configs/conforformer/OMOL_full_dict.txt
+for target in absorption_nm emission_nm quantum_yield; do
+  target_dir="$CF_MODEL_ROOT/molecule/mean/conforformer_morgan_solvent/$target"
+  test -f "$target_dir/model.joblib" || { echo "Missing model: $target_dir" >&2; exit 2; }
+  test -f "$target_dir/feature_metadata.json"
+done
+
+# Publish the JSON only after successful inference and JSON validation.
+"$CF_PY" -u scripts/predict_conforformer_case.py \
+  --smiles "$FLUORCAST_SMILES" \
+  --solvent-smiles "$FLUORCAST_SOLVENT_SMILES" \
+  --model-root "$CF_MODEL_ROOT" \
+  --checkpoint models/conforformer/ConforFormer.pt \
+  --dictionary configs/conforformer/OMOL_full_dict.txt \
+  --split-type molecule \
+  --pooling mean \
+  --feature-set conforformer_morgan_solvent \
+  --device cuda \
+  --json > "$RESULT_DIR/conforformer_morgan.json.tmp"
+
+"$CF_PY" -m json.tool "$RESULT_DIR/conforformer_morgan.json.tmp" >/dev/null
+mv "$RESULT_DIR/conforformer_morgan.json.tmp" "$RESULT_DIR/conforformer_morgan.json"
+SBATCH
+)
+
+printf 'Base job: %s\nConforFormer job: %s\nResults: %s\n' \
+  "$BASE_JOB" "$CF_JOB" "$RESULT_DIR"
+printf 'Inspect with: cd %q\n' "$RESULT_DIR"
+)
+```
+
+The jobs are independent, so a ConforFormer failure does not erase a successful
+base prediction, or vice versa. Graph inference in the base job uses CPU;
+ConforFormer encoding uses the allocated GPU. Adjust the GPU type and wall time
+for your cluster if needed. No literature values are supplied for an unknown
+molecule, so experimental-error columns are not populated with fabricated values.
+
+### Monitor jobs and read the results
+
+Copy the exact results path and job IDs printed by the submission block:
+
+```bash
+squeue -u "$USER"
+sacct -j BASE_JOB_ID,CF_JOB_ID --format=JobID,JobName,State,ExitCode,Elapsed
+
+cd /path/to/printed/results/directory
+ls -lh
+cat base-*.err conforformer-*.err
+```
+
+After the jobs complete, inspect whichever outputs were generated:
+
+```bash
+cat all_models.csv
+cat full_fluorcast_report.md
+cat conforformer_morgan.json
+```
+
+| Output | Contents |
+|---|---|
+| `all_models.csv` (copy of `base_predictions.csv`) | Individual available tree, MLP and graph model predictions, applicability-domain diagnostics and optional experimental errors |
+| `absorption_predictions.csv`, `emission_predictions.csv`, `quantum_yield_predictions.csv` | Per-target base predictions |
+| `full_fluorcast_report.json` / `.md` | Final base/hybrid report, calculated Stokes shift and confidence diagnostics |
+| `conforformer_morgan.json` | Separate ConforFormer + Morgan + solvent downstream predictions, model provenance, direct/derived Stokes shift and cache metadata |
+| `base-*.out/.err`, `conforformer-*.out/.err` | Slurm logs for troubleshooting |
+
+The hybrid report does not incorporate ConforFormer predictions. Compare the
+two outputs; they are not one newly trained ensemble. Missing model artifacts
+may reduce the number of base predictions. The full report requires finite
+absorption and emission predictions. If a hybrid directory is absent, the
+predictor falls back to the mean of available base predictions for that target;
+inspect each target report's `prediction_method` and warnings. If an existing
+hybrid artifact is incompatible, the report can fail rather than silently
+substitute it. Quantum-yield output depends on available trained models.
+
+ConforFormer reports the direct Stokes-shift prediction if a trained target is
+available; otherwise it uses predicted emission minus predicted absorption.
+`derived_stokes_shift_nm` always gives the difference. New pooled embeddings
+are cached by default under `.cache/conforformer_inference/`.
+
+### Run only selected models
+
+For base + hybrid only, submit just the CPU job from the consolidated block
+(remove the ConforFormer preflight checks and GPU submission). For ConforFormer
++ Morgan only, submit just the GPU job (remove the base preflight checks and
+CPU submission). Keep the shared result-directory setup and print only the
+job ID you actually submit. Set `SKIP_HYBRID=1` to skip hybrid inference while
+still producing a full base summary if absorption and emission are available.
+
+For a raw base-model comparison when no absorption artifacts exist, replace
+the full-prediction invocation and subsequent copy/exit in the CPU job with:
+
+```bash
+"$BASE_PY" -u scripts/predict_all_models.py "${args[@]}" \
+  --out "$RESULT_DIR/all_models.csv"
+```
+
+The existing `slurm/base_models/run_predict_all_models.sbatch` wrapper is
+for a prepared benchmark case: its default known emission and QY are not
+appropriate for arbitrary new molecules. The commands above bypass those
+benchmark defaults. For a known benchmark, optional arguments supported by
+both Python entry points are `--known-absorption-nm`,
+`--known-emission-nm` and `--known-quantum-yield`; add them only when the
+corresponding measured values are actually known.
+
+### ConforFormer batch prediction
+
+Create an input CSV in the ConforFormer checkout, for example
+`inputs/my_molecules.csv`:
+
+```csv
+name,smiles,solvent_smiles
+Molecule_1,c1ccccc1,CCO
+Molecule_2,c1ccncc1,O
+```
+
+The required columns are `smiles` and `solvent_smiles`; `name` is optional.
+Use the GPU job from the consolidated workflow, retaining its module reloads,
+environment and artifact checks. Replace the single-case inference command
+(including the JSON validation and move) with:
+
+```bash
+"$CF_PY" -u scripts/predict_conforformer_case.py \
+  --input-csv inputs/my_molecules.csv \
+  --output-csv "$RESULT_DIR/conforformer_batch.csv" \
+  --model-root "$CF_MODEL_ROOT" \
+  --checkpoint models/conforformer/ConforFormer.pt \
+  --dictionary configs/conforformer/OMOL_full_dict.txt \
+  --split-type molecule \
+  --pooling mean \
+  --feature-set conforformer_morgan_solvent \
   --device cuda
 ```
 
-Batch CSV:
+Increase wall time for large batches. Inspect the CSV's `status` and `error`
+columns for per-molecule failures even when Slurm reports success. For other
+trained feature configurations, use `--feature-set conforformer_solvent --pooling mean`
+or `--feature-set morgan_solvent --pooling not_applicable` and select the
+corresponding model root. The Morgan-only configuration does not need a GPU;
+for encoder inference `--device cpu` or `--device auto` are also supported.
+Match the Python environment to the selected model and run computational work
+on allocated nodes, not the login node.
 
-```bash
-"$PY" scripts/predict_conforformer_case.py \
-  --input-csv case_studies.csv \
-  --output-csv case_study_predictions.csv \
-  --model-root "models/conforformer_downstream/<run_id>" \
-  --device auto
-```
+### Nibi troubleshooting
 
-The batch input requires `smiles` and `solvent_smiles`; `name` is optional. The
-output includes canonicalized SMILES, `absorption_nm`, `emission_nm`,
-`quantum_yield`, `stokes_shift_nm`, `derived_stokes_shift_nm`, `stokes_source`,
-`status`, and `error`.
-
-By default the script expects the molecule split, `mean` pooled ConforFormer
-embedding, and `conforformer_morgan_solvent` representation. The corresponding
-model directories are:
-
-```text
-models/conforformer_downstream/<run_id>/molecule/mean/conforformer_morgan_solvent/<target>/
-```
-
-`stokes_shift_nm` is reported from the direct trained Stokes model when that
-target artifact exists. The script always also reports `derived_stokes_shift_nm`
-as predicted emission minus predicted absorption. If the direct Stokes target is
-not present, `stokes_shift_nm` is derived and `stokes_source` is `derived`.
-
-Use `--model-root` to point at a specific downstream run. If omitted, the script
-looks for a single discoverable run under `models/conforformer_downstream/`, or
-uses `training_manifest.json` metadata to choose among runs with saved models.
-Use `--device auto`, `--device cpu`, or `--device cuda` for encoder inference.
-New pooled embeddings are cached by default under
-`.cache/conforformer_inference/`; cache keys include the canonical SMILES,
-checkpoint hash, dictionary hash, conformer configuration, preprocessing
-configuration, and pooling configuration.
-
-JSON output for one case:
-
-```bash
-"$PY" scripts/predict_conforformer_case.py \
-  --smiles "YOUR_CHROMOPHORE_SMILES" \
-  --solvent-smiles "O" \
-  --model-root "models/conforformer_downstream/<run_id>" \
-  --json
-```
-
-### Full hybrid prediction, recommended
-
-The preferred end-to-end workflow predicts absorption, emission, quantum yield,
-calculates Stokes shift from the paired absorption/emission predictions, and
-writes full JSON and Markdown reports.
-
-```bash
-cd ~/scratch/FluorCast
-
-export FLUORCAST_SMILES="YOUR_CHROMOPHORE_SMILES"
-export FLUORCAST_SOLVENT_SMILES="YOUR_SOLVENT_SMILES"
-export FLUORCAST_OUT_DIR="outputs/predictions/example_full"
-export FLUORCAST_TREE_MODEL_DIR="models/experiments_fluodb"
-export FLUORCAST_NEURAL_MODEL_DIR="models/neural_experiments_fluodb"
-export FLUORCAST_ABS_HYBRID_DIR="models/production_hybrid/absorption_nm"
-export FLUORCAST_EM_HYBRID_DIR="models/production_hybrid/emission_nm"
-export FLUORCAST_QY_HYBRID_DIR="models/production_hybrid/quantum_yield"
-
-mkdir -p outputs/slurm
-
-sbatch slurm/run_predict_full_fluorcast.sbatch
-```
-
-The wrapper uses `models/experiments_fluodb` for tree models and
-`models/neural_experiments_fluodb` for neural models. Override them with
-`FLUORCAST_TREE_MODEL_DIR` and `FLUORCAST_NEURAL_MODEL_DIR`. Set
-`FLUORCAST_SKIP_HYBRID=1` to produce a base-model-only report. Production full
-reports require the selected base-model directories to include absorption
-artifacts.
-
-For a base-only smoke test against an older absorption-capable tree directory:
-
-```bash
-export FLUORCAST_TREE_MODEL_DIR="models/chemfluor_combined_fluodb"
-export FLUORCAST_NEURAL_MODEL_DIR="models/does_not_exist"
-export FLUORCAST_SKIP_HYBRID="1"
-mkdir -p outputs/slurm
-sbatch slurm/run_predict_full_fluorcast.sbatch
-```
-
-Only explicitly trained production hybrid artifacts belong under:
-
-```text
-models/production_hybrid/absorption_nm/
-models/production_hybrid/emission_nm/
-models/production_hybrid/quantum_yield/
-```
-
-Override those locations with `FLUORCAST_ABS_HYBRID_DIR`,
-`FLUORCAST_EM_HYBRID_DIR`, and `FLUORCAST_QY_HYBRID_DIR`. These directories
-contain trained model artifacts and should not be committed.
-
-### Base-model comparison prediction
-
-Use `scripts/predict_all_models.py` after trained base-model artifacts exist.
-For the prepared benchmark/presentation prediction, use the included Slurm script:
-
-```bash
-cd ~/scratch/FluorCast
-mkdir -p outputs/slurm
-sbatch slurm/base_models/run_predict_all_models.sbatch
-```
-
-For a custom molecule, replace the "python scripts/predict_all_models.py..." portion of the script with:
-
-```bash
-python scripts/predict_all_models.py \
-  --smiles "YOUR_CHROMOPHORE_SMILES" \
-  --solvent-smiles "YOUR_SOLVENT_SMILES" \
-  --graph-model-dirs \
-    models/graph_gin_emission_3seeds_gpu/seed_0/graph_gin \
-    models/graph_gin_emission_3seeds_gpu/seed_1/graph_gin \
-    models/graph_gin_emission_3seeds_gpu/seed_2/graph_gin \
-    models/graph_gcn_emission_3seeds_gpu/seed_0/graph_gcn \
-    models/graph_gcn_emission_3seeds_gpu/seed_1/graph_gcn \
-    models/graph_gcn_emission_3seeds_gpu/seed_2/graph_gcn \
-  --out outputs/predictions/new_molecule_prediction.csv
-```
-
-The prediction table includes:
-
-```text
-model
-model_family
-seed
-predicted_emission_nm
-predicted_quantum_yield
-emission_abs_error_nm
-quantum_yield_abs_error
-nearest_training_similarity
-nearest_training_smiles
-confidence_label
-outside_applicability_domain
-```
+- After every `module purge`, reload `python/3.11`, `gcc`, and `rdkit`
+  before invoking the virtual environment's Python. RDKit installed through
+  modules is not guaranteed to survive a purge, even when the venv is active.
+  `module purge || true` tolerates a nonzero purge status; the individual
+  module loads and import checks must still succeed. Use the module stack
+  compatible with your installed venv.
+- A missing `predict_conforformer_case.py` means the selected checkout is
+  outdated or incorrect. Check the repository path and branch before pulling.
+- If ConforFormer cannot discover a run, explicitly set `CF_MODEL_ROOT` to the
+  directory immediately above the split/pooling/feature-set hierarchy; some
+  trained runs have an extra nested directory.
+- A `.json.tmp` without the final JSON indicates an incomplete or invalid
+  prediction. Inspect the job's stderr and temporary file before retrying.
+  A nonzero Slurm exit status can coexist with usable partial base outputs.
+- If CUDA is unavailable, verify the GPU allocation and compatible PyTorch
+  environment. Do not run CUDA inference directly on the login node.
 
 ### Desktop app JSON prediction
 
 The desktop-app runner accepts `model_choice: "hybrid"` and returns one full
-FluorCast prediction record.
+FluorCast prediction record. From the base checkout, save the following JSON
+as `jobs/job-example-001/input.json` (create the parent directory first):
 
 ```json
 {
@@ -646,10 +778,15 @@ FluorCast prediction record.
 Submit with:
 
 ```bash
+cd ~/scratch/FluorCast
+mkdir -p outputs/slurm jobs/job-example-001
 export FLUORCAST_INPUT_JSON="jobs/job-example-001/input.json"
 export FLUORCAST_OUTPUT_JSON="jobs/job-example-001/output.json"
 sbatch slurm/run_prediction_job.sbatch
 ```
+
+This is the app-facing hybrid workflow, not the combined base/ConforFormer
+comparison above.
 
 ## Check Results
 
@@ -682,8 +819,6 @@ cat outputs/graph_seed_summary_grouped.csv
 cat outputs/hybrid_three_way/*/*/metrics_summary.md
 cat outputs/paired_stokes_three_way/*/paired_spectral_metrics_summary.md
 cat outputs/paired_spectral_three_way/*/*/paired_spectral_metrics_summary.md
-cat outputs/predictions/example_full/full_fluorcast_report.md
-cat outputs/predictions/difficult_benchmark_all_models_with_graphs_and_qy.csv
 ```
 
 View Queue
@@ -1077,105 +1212,10 @@ Each trained target directory contains a saved estimator (`model.joblib`) and it
 
 ### 6. Predicting New Molecules
 
-The ConforFormer prediction script supports individual chromophores and batch CSV input.
-
-For new molecules, the script:
-
-1. Canonicalizes the chromophore and solvent SMILES.
-2. Generates conformers and ConforFormer embeddings.
-3. Constructs the selected molecular and solvent features.
-4. Loads previously trained downstream estimators.
-5. Predicts molecular properties without retraining.
-
-#### Single-Molecule Prediction
-
-For example, predict molecular properties in ethanol:
-
-```bash
-cd ~/scratch/FluorCast
-
-"$FLUORCAST_PYTHON" scripts/predict_conforformer_case.py \
-  --smiles "c1ccccc1" \
-  --solvent-smiles "CCO" \
-  --model-root models/conforformer_downstream/YOUR_RUN_ID \
-  --checkpoint models/conforformer/ConforFormer.pt \
-  --dictionary configs/conforformer/OMOL_full_dict.txt \
-  --split-type molecule \
-  --pooling mean \
-  --feature-set conforformer_morgan_solvent \
-  --device cuda
-```
-
-Replace `YOUR_RUN_ID` with a trained run containing the requested model artifacts.
-
-This example uses benzene in ethanol to demonstrate the prediction interface; it is not intended as a validated fluorescence benchmark.
-
-For JSON output, add:
-
-```bash
---json
-```
-
-For CPU inference, use `--device cpu`. Alternatively, use `--device auto` to select an available device.
-
-#### Batch Prediction
-
-Prepare a CSV with the following columns:
-
-```csv
-name,smiles,solvent_smiles
-Molecule_1,c1ccccc1,CCO
-Molecule_2,c1ccncc1,O
-```
-
-Run:
-
-```bash
-"$FLUORCAST_PYTHON" scripts/predict_conforformer_case.py \
-  --input-csv inputs/my_molecules.csv \
-  --output-csv outputs/predictions/conforformer_batch.csv \
-  --model-root models/conforformer_downstream/YOUR_RUN_ID \
-  --split-type molecule \
-  --pooling mean \
-  --feature-set conforformer_morgan_solvent \
-  --device cuda
-```
-
-The output CSV includes:
-
-```text
-name
-smiles
-canonical_smiles
-solvent_smiles
-canonical_solvent_smiles
-absorption_nm
-emission_nm
-quantum_yield
-stokes_shift_nm
-derived_stokes_shift_nm
-stokes_source
-status
-error
-```
-
-If a direct Stokes-shift model is available, `stokes_shift_nm` contains its prediction. Otherwise, the value is derived from predicted emission minus predicted absorption. `derived_stokes_shift_nm` always reports the latter calculation.
-
-#### Alternative Feature Configurations
-
-To predict using only ConforFormer embeddings and solvent descriptors:
-
-```bash
---feature-set conforformer_solvent --pooling mean
-```
-
-To predict using the Morgan baseline:
-
-```bash
---feature-set morgan_solvent --pooling not_applicable
-```
-
-The corresponding trained model artifacts must exist.
+For single-molecule and batch inference, see the consolidated
+[Predicting New Molecules](#predicting-new-molecules) section above. It includes
+the GPU submission, explicit model-root selection, feature configurations,
+environment/module checks and output interpretation.
 
 ### 7. Model Validation
 
